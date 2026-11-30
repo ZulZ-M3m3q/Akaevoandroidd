@@ -1,0 +1,99 @@
+name: Build AkaiserEvodroid iOS (unsigned IPA)
+
+# Builds the open-source Play! PS2 emulator for iOS on a GitHub macOS runner and packages an UNSIGNED .ipa
+# for sideloading (AltStore / SideStore / Sideloadly sign it with your own Apple ID).
+# Stage 1: base app + rename. Also saves a report of Play!'s iOS source layout so stage 2 (touch overlay,
+# settings, card scanner, account link) can be written against the real code.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - name: Download Play! (open source PS2 emulator)
+        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/jpd002/Play-.git Play-
+
+      - name: Show Play!'s own iOS CI recipe (reference)
+        run: |
+          echo "---- Xcode ----"; xcodebuild -version; cmake --version || true
+          echo "---- build-ios.yaml ----"
+          cat Play-/.github/workflows/build-ios.yaml 2>/dev/null || echo "(not found)"
+          echo "---- CMake presets ----"
+          (cd Play- && cmake --list-presets 2>&1 | head -40) || true
+
+      - name: Record iOS source layout for stage 2
+        run: |
+          {
+            echo "## iOS source files"
+            find Play- -path '*ui_ios*' -type f \( -name '*.mm' -o -name '*.m' -o -name '*.h' -o -name '*.swift' -o -name '*.plist' -o -name '*.storyboard' -o -name '*.xib' -o -name 'CMakeLists.txt' \) | sort | head -150
+            echo; echo "## Key words in iOS UI sources"
+            grep -rn -i -E "ControlPad|OnScreenController|StatsManager|GetFrames|SoundHandler|volume|JIT|arcade|barcode|HttpServer" Play-/Source/ui_ios 2>/dev/null | cut -c1-200 | head -120
+            echo; echo "## Info.plist candidates"
+            find Play- -name 'Info*.plist' -not -path '*/Dependencies/*' | head
+          } > ios-layout.txt
+          cat ios-layout.txt | head -80
+
+      - name: Install build tools
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Configure (CMake + Xcode generator, iOS toolchain)
+        run: |
+          set -o pipefail
+          cd Play-
+          mkdir -p build && cd build
+          TC=$(find .. -name ios.cmake -path '*cmake-ios*' | head -1)
+          test -n "$TC" || { echo "ios.cmake toolchain not found"; exit 1; }
+          echo "toolchain: $TC"
+          cmake .. -G Xcode -DCMAKE_TOOLCHAIN_FILE="$TC" -DTARGET_IOS=ON 2>&1 | tee "$GITHUB_WORKSPACE/configure.log"
+
+      - name: Build (Release, no code signing)
+        run: |
+          set -o pipefail
+          cd Play-/build
+          cmake --build . --config Release -- CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Package unsigned IPA (renamed AkaiserEvodroid)
+        run: |
+          APP=$(find Play-/build -type d -name '*.app' -path '*Release-iphoneos*' | head -1)
+          if [ -z "$APP" ]; then echo "NO .app FOUND. Candidates:"; find Play-/build -name '*.app' -maxdepth 6; exit 1; fi
+          echo "built app: $APP"
+          PL="$APP/Info.plist"
+          setkey() { /usr/libexec/PlistBuddy -c "Set :$1 $2" "$PL" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$PL"; }
+          setkey CFBundleDisplayName AkaiserEvodroid
+          setkey CFBundleName AkaiserEvodroid
+          setkey CFBundleIdentifier com.akaiser.evodroid
+          setkey CFBundleShortVersionString 1.0.1
+          setkey CFBundleVersion 1
+          /usr/libexec/PlistBuddy -c "Print" "$PL" | head -40
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          zip -qry AkaiserEvodroid_A.1_iOS_unsigned.ipa Payload
+          ls -la AkaiserEvodroid_A.1_iOS_unsigned.ipa
+
+      - name: Error summary (only runs if a step failed)
+        if: failure()
+        run: |
+          {
+            echo "## iOS build error summary"
+            echo "### configure.log (tail)"; echo '```'; tail -30 configure.log 2>/dev/null || echo "(none)"; echo '```'
+            echo "### build.log (errors)"; echo '```'
+            grep -n -E "error:|fatal error|\*\* BUILD FAILED|ld: |Undefined symbols|No such file" -A3 build.log 2>/dev/null | head -80 || echo "(none)"; echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AkaiserEvodroid-iOS-unsigned-ipa
+          path: AkaiserEvodroid_A.1_iOS_unsigned.ipa
+
+      - name: Upload logs and source layout
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-logs
+          path: |
+            ios-layout.txt
+            configure.log
+            build.log
